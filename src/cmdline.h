@@ -17,6 +17,8 @@ void cmd_start();
 void cmd_stop();
 void cmd_rate(rate_gbps_t rate);
 void cmd_churn(churn_fpm_t churn);
+void cmd_activate_warmup();
+void cmd_deactivate_warmup();
 void cmd_timer(time_s_t time);
 
 extern struct runtime_config_t runtime_config;

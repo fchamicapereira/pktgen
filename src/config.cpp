@@ -32,6 +32,7 @@ void config_init(int argc, char **argv) {
   config.dump_flows_to_file = false;
   config.kvs_mode           = false;
   config.kvs_get_ratio      = DEFAULT_KVS_GET_RATIO;
+  config.warmup_active      = false;
   config.rx.port            = 0;
   config.tx.port            = 1;
   config.tx.num_cores       = 1;

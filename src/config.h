@@ -24,6 +24,10 @@ struct config_t {
   bool kvs_mode;
   double kvs_get_ratio;
 
+  // Warmup mode (console `warmup <state>`): workers cycle through the warmup flow index
+  // sequence (every flow once) instead of the configured distribution.
+  bool warmup_active;
+
   rate_gbps_t rate;
 
   struct {

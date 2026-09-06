@@ -56,12 +56,14 @@ struct worker_config_t {
 
   const bytes_t pkt_size;
   const std::optional<std::vector<uint64_t>> worker_flow_idx_seq;
+  const std::optional<std::vector<uint64_t>> worker_warmup_flow_idx_seq;
   const runtime_config_t *runtime;
 
   worker_config_t(struct rte_mempool *_pool, uint16_t _queue_id, bytes_t _pkt_size,
-                  std::optional<std::vector<uint64_t>> _worker_flow_idx_seq, const runtime_config_t *_runtime)
+                  std::optional<std::vector<uint64_t>> _worker_flow_idx_seq,
+                  std::optional<std::vector<uint64_t>> _worker_warmup_flow_idx_seq, const runtime_config_t *_runtime)
       : ready(false), pool(_pool), queue_id(_queue_id), pkt_size(_pkt_size), worker_flow_idx_seq(std::move(_worker_flow_idx_seq)),
-        runtime(_runtime) {}
+        worker_warmup_flow_idx_seq(std::move(_worker_warmup_flow_idx_seq)), runtime(_runtime) {}
 };
 
 // Initializes a given port using global settings.
@@ -309,7 +311,7 @@ static int tx_worker_main(void *arg) {
   const std::vector<std::vector<enum kvs_op>> kvs_ops_per_flow = generate_kvs_ops_per_flow();
   const size_t total_kvs_ops_per_flow                          = kvs_ops_per_flow[0].size();
   const std::vector<uint64_t> &local_seq                       = config.sync_cores ? flow_idx_seq : *worker_config->worker_flow_idx_seq;
-  const size_t flow_idx_seq_size                               = local_seq.size();
+  const std::vector<uint64_t> &local_warmup_seq = config.sync_cores ? warmup_flow_idx_seq : *worker_config->worker_warmup_flow_idx_seq;
 
   struct rte_mbuf **mbufs = (struct rte_mbuf **)rte_malloc("mbufs", sizeof(rte_mbuf *) * NUM_SAMPLE_PACKETS, 0);
   if (mbufs == NULL) {
@@ -396,13 +398,17 @@ static int tx_worker_main(void *arg) {
     const uint64_t burst_base =
         config.sync_cores ? shared_flow_idx_counter.fetch_add(BURST_SIZE, std::memory_order_relaxed) : local_flow_idx_counter;
 
+    // In warmup mode, walk the warmup sequence (every flow once) instead of the distribution.
+    const std::vector<uint64_t> &seq = config.warmup_active ? local_warmup_seq : local_seq;
+    const size_t seq_size            = seq.size();
+
     // Generate a burst of packets
     for (int i = 0; i < BURST_SIZE; i++) {
       rte_mbuf *mbuf = mbuf_burst[i % NUM_SAMPLE_PACKETS];
       total_pkt_size += mbuf->pkt_len;
       byte_t *pkt = rte_pktmbuf_mtod(mbuf, byte_t *);
 
-      const uint64_t flow_idx   = local_seq[(burst_base + i) % flow_idx_seq_size];
+      const uint64_t flow_idx   = seq[(burst_base + i) % seq_size];
       ticks_t &flow_timer       = flows_timers[flow_idx];
       size_t &chosen_kvs_op_idx = chosen_kvs_op_idxs[flow_idx];
       enum kvs_op chosen_kvs_op = kvs_ops_per_flow[flow_idx][chosen_kvs_op_idx];
@@ -425,7 +431,7 @@ static int tx_worker_main(void *arg) {
     num_total_tx += rte_eth_tx_burst(config.tx.port, queue_id, mbuf_burst, BURST_SIZE);
 
     if (!config.sync_cores) {
-      local_flow_idx_counter = (local_flow_idx_counter + BURST_SIZE) % flow_idx_seq_size;
+      local_flow_idx_counter = (local_flow_idx_counter + BURST_SIZE) % seq_size;
     }
 
     while ((period_start_tick = now()) < period_end_tick) {
@@ -530,9 +536,12 @@ int main(int argc, char *argv[]) {
   }
 
   generate_flow_idx_sequence();
+  generate_warmup_flow_idx_sequence();
 
   const std::vector<std::vector<uint64_t>> flow_idx_seq_per_worker =
       config.sync_cores ? std::vector<std::vector<uint64_t>>{} : generate_flow_idx_sequence_per_worker();
+  const std::vector<std::vector<uint64_t>> warmup_flow_idx_seq_per_worker =
+      config.sync_cores ? std::vector<std::vector<uint64_t>>{} : generate_warmup_flow_idx_sequence_per_worker();
 
   std::vector<std::unique_ptr<worker_config_t>> workers_configs(config.tx.num_cores);
 
@@ -541,9 +550,11 @@ int main(int argc, char *argv[]) {
     const uint16_t queue_id = i;
 
     std::optional<std::vector<uint64_t>> worker_seq = config.sync_cores ? std::nullopt : std::optional{flow_idx_seq_per_worker[i]};
+    std::optional<std::vector<uint64_t>> worker_warmup_seq =
+        config.sync_cores ? std::nullopt : std::optional{warmup_flow_idx_seq_per_worker[i]};
 
-    workers_configs[i] =
-        std::make_unique<worker_config_t>(mbufs_pools[i], queue_id, config.pkt_size, std::move(worker_seq), &runtime_config);
+    workers_configs[i] = std::make_unique<worker_config_t>(mbufs_pools[i], queue_id, config.pkt_size, std::move(worker_seq),
+                                                           std::move(worker_warmup_seq), &runtime_config);
     rte_eal_remote_launch(tx_worker_main, static_cast<void *>(workers_configs[i].get()), lcore_id);
   }
 

@@ -144,6 +144,30 @@ std::vector<std::vector<uint64_t>> generate_flow_idx_sequence_per_worker() {
   return flow_idx_seq_per_worker;
 }
 
+std::vector<uint64_t> warmup_flow_idx_seq;
+
+// Warmup sequence: every flow exactly once, in reverse index order so that it does not
+// coincide with the beginning of the uniform sequence.
+void generate_warmup_flow_idx_sequence() {
+  LOG("Generating warmup flow index sequence (every flow once)...");
+  warmup_flow_idx_seq = generate_uniform_flow_idx_sequence(flows.size());
+  std::reverse(warmup_flow_idx_seq.begin(), warmup_flow_idx_seq.end());
+}
+
+std::vector<std::vector<uint64_t>> generate_warmup_flow_idx_sequence_per_worker() {
+  LOG("Distributing warmup flow indexes per worker...");
+  std::vector<std::vector<uint64_t>> warmup_flow_idx_seq_per_worker(config.tx.num_cores);
+
+  size_t total_entries = std::max(warmup_flow_idx_seq.size(), (size_t)config.tx.num_cores);
+  uint16_t worker_id   = 0;
+  for (size_t i = 0; i < total_entries; i++) {
+    warmup_flow_idx_seq_per_worker[worker_id].push_back(warmup_flow_idx_seq[i % warmup_flow_idx_seq.size()]);
+    worker_id = (worker_id + 1) % config.tx.num_cores;
+  }
+
+  return warmup_flow_idx_seq_per_worker;
+}
+
 std::string flow_to_string(const flow_t &flow) {
   std::stringstream ss;
 
