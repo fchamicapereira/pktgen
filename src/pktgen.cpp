@@ -8,6 +8,7 @@
 #include <rte_malloc.h>
 #include <rte_mbuf.h>
 #include <rte_random.h>
+#include <rte_tcp.h>
 #include <rte_udp.h>
 #include <signal.h>
 #include <stdint.h>
@@ -201,17 +202,37 @@ static void generate_template_packet(byte_t *pkt, uint16_t size) {
   ip_hdr->src_addr        = 0; // Parameter
   ip_hdr->dst_addr        = 0; // Parameter
 
-  // Initialize the UDP header
-  struct rte_udp_hdr *udp_hdr = (struct rte_udp_hdr *)(ip_hdr + 1);
-  current_pkt_size += sizeof(rte_udp_hdr);
-  current_pkt_ptr += sizeof(rte_udp_hdr);
+  if (config.tcp_syn) {
+    // SYN flood: every packet is a TCP SYN with a fixed sequence number. This is not TCP traffic
+    // (no handshake, no state, no checksum). Flows are still identified by the 4-tuple, and the
+    // ports sit at the same offsets as in the UDP header, so modify_packet() needs no changes.
+    ip_hdr->next_proto_id = IPPROTO_TCP;
 
-  udp_hdr->src_port    = 0; // Parameter
-  udp_hdr->dst_port    = 0; // Parameter
-  udp_hdr->dgram_cksum = 0;
-  udp_hdr->dgram_len   = rte_cpu_to_be_16(size - (sizeof(rte_ether_hdr) + sizeof(rte_ipv4_hdr)));
+    struct rte_tcp_hdr *tcp_hdr = (struct rte_tcp_hdr *)(ip_hdr + 1);
+    current_pkt_size += sizeof(rte_tcp_hdr);
+    current_pkt_ptr += sizeof(rte_tcp_hdr);
+
+    memset(tcp_hdr, 0, sizeof(rte_tcp_hdr));
+    tcp_hdr->src_port  = 0; // Parameter
+    tcp_hdr->dst_port  = 0; // Parameter
+    tcp_hdr->sent_seq  = rte_cpu_to_be_32(1);
+    tcp_hdr->data_off  = (sizeof(rte_tcp_hdr) / 4) << 4;
+    tcp_hdr->tcp_flags = RTE_TCP_SYN_FLAG;
+    tcp_hdr->rx_win    = rte_cpu_to_be_16(UINT16_MAX);
+  } else {
+    // Initialize the UDP header
+    struct rte_udp_hdr *udp_hdr = (struct rte_udp_hdr *)(ip_hdr + 1);
+    current_pkt_size += sizeof(rte_udp_hdr);
+    current_pkt_ptr += sizeof(rte_udp_hdr);
+
+    udp_hdr->src_port    = 0; // Parameter
+    udp_hdr->dst_port    = 0; // Parameter
+    udp_hdr->dgram_cksum = 0;
+    udp_hdr->dgram_len   = rte_cpu_to_be_16(size - (sizeof(rte_ether_hdr) + sizeof(rte_ipv4_hdr)));
+  }
 
   if (config.kvs_mode) {
+    struct rte_udp_hdr *udp_hdr = (struct rte_udp_hdr *)(ip_hdr + 1);
     udp_hdr->dst_port = rte_cpu_to_be_16(KVSTORE_PORT);
 
     struct kvs_hdr_t *kvs_hdr = (struct kvs_hdr_t *)(udp_hdr + 1);
@@ -235,9 +256,11 @@ static void generate_template_packet(byte_t *pkt, uint16_t size) {
 static void modify_packet(byte_t *pkt, const flow_t &flow, enum kvs_op kvs_op) {
   struct rte_ether_hdr *ether_hdr = (struct rte_ether_hdr *)pkt;
   struct rte_ipv4_hdr *ip_hdr     = (struct rte_ipv4_hdr *)(ether_hdr + 1);
-  struct rte_udp_hdr *udp_hdr     = (struct rte_udp_hdr *)(ip_hdr + 1);
+  // The ports are the first four bytes of both the UDP and the TCP header, so this view also
+  // serves the --tcp-syn packets.
+  struct rte_udp_hdr *udp_hdr = (struct rte_udp_hdr *)(ip_hdr + 1);
 
-  ip_hdr->next_proto_id = IPPROTO_UDP;
+  ip_hdr->next_proto_id = config.tcp_syn ? IPPROTO_TCP : IPPROTO_UDP;
 
   if (config.kvs_mode) {
     ip_hdr->src_addr  = flow.src_ip;

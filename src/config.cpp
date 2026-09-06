@@ -32,6 +32,7 @@ void config_init(int argc, char **argv) {
   config.dump_flows_to_file = false;
   config.kvs_mode           = false;
   config.kvs_get_ratio      = DEFAULT_KVS_GET_RATIO;
+  config.tcp_syn            = false;
   config.warmup_active      = false;
   config.rx.port            = 0;
   config.tx.port            = 1;
@@ -82,6 +83,8 @@ void config_init(int argc, char **argv) {
       ->check(CLI::IsMember({"uniform", "zipf"}));
   app.add_option("--zipf-param", config.zipf_param, "Zipf parameter")->default_val(DEFAULT_ZIPF_PARAM)->check(CLI::NonNegativeNumber);
   app.add_option("--pcap", config.pcap_fname, "Pcap file to replay");
+  app.add_flag("--tcp-syn", config.tcp_syn,
+               "SYN flood: every packet is a TCP SYN (fixed seq, no handshake, no state); not TCP traffic. Incompatible with --kvs-mode");
 
   uint32_t logical_batch_size = 0;
   CLI::Option *logical_batch_size_opt =
@@ -112,6 +115,10 @@ void config_init(int argc, char **argv) {
   }
 
   rte_srand(config.seed);
+
+  if (config.tcp_syn && config.kvs_mode) {
+    rte_exit(EXIT_FAILURE, "--tcp-syn and --kvs-mode are mutually exclusive.\n");
+  }
 
   if (config.kvs_mode) {
     if (pkt_size_opt->count() > 0) {
@@ -159,6 +166,7 @@ void config_print() {
     LOG("Unique flows:     %s", config.force_unique_flows ? "true" : "false");
     LOG("KVS mode:         %s", config.kvs_mode ? "true" : "false");
     LOG("KVS get ratio:    %lf", config.kvs_get_ratio);
+    LOG("TCP SYN flood:    %s", config.tcp_syn ? "true" : "false");
   } else {
     LOG("Pcap file:        %s", config.pcap_fname.c_str());
   }

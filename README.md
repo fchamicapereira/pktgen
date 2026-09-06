@@ -34,6 +34,14 @@ To bring up the help menu from pktgen specifically, one can use a testing EAL co
 $ sudo ./Debug/bin/pktgen --no-huge --no-shconf --vdev "net_tap0,iface=test_rx" --vdev "net_tap1,iface=test_tx" -- --help
 ```
 
+## SYN flood mode
+
+By default pktgen sends UDP packets. With `--tcp-syn` **every packet is a TCP
+SYN** (fixed sequence number, no handshake, no state, no TCP checksum): this is
+a SYN flood, not TCP traffic. Flows are still identified by the 4-tuple, and all
+the other knobs (flows, distribution, churn, rate, packet size) apply unchanged.
+It is incompatible with `--kvs-mode`.
+
 ## Testing
 
 Example pktgen configuration (for testing purposes):
