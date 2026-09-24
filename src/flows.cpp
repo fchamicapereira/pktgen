@@ -15,6 +15,7 @@
 #include "log.h"
 #include "random.h"
 #include "config.h"
+#include "dns.h"
 #include "pcap_reader.h"
 
 std::vector<flow_t> flows;
@@ -36,10 +37,22 @@ static flow_t generate_random_flow() {
     flow.kvs_value[i] = (uint8_t)(rte_rand() & 0xff);
   }
 
+  flow.dns_announced = 0;
+
   return flow;
 }
 
+static void generate_base_flows();
+
 void generate_flows() {
+  generate_base_flows();
+
+  if (config.dns_mode) {
+    dns_build_all_messages();
+  }
+}
+
+static void generate_base_flows() {
   std::unordered_set<flow_t, flow_hash_t, flow_comp_t> flows_set;
 
   if (!config.pcap_fname.empty()) {
@@ -100,6 +113,10 @@ void generate_flows() {
 void randomize_flow(uint64_t flow_idx) {
   assert(flow_idx < flows.size() && "Invalid flow index");
   flows[flow_idx] = generate_random_flow();
+
+  if (config.dns_mode) {
+    dns_build_message(flow_idx);
+  }
 }
 
 const std::vector<flow_t> &get_generated_flows() { return flows; }

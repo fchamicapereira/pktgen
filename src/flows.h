@@ -15,6 +15,7 @@ struct flow_t {
   rte_be16_t dst_port;
   kv_key_t kvs_key;
   kv_value_t kvs_value;
+  uint8_t dns_announced;
 };
 
 struct flow_hash_t {

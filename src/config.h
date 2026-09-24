@@ -25,6 +25,13 @@ struct config_t {
   double kvs_get_ratio;
   bool tcp_syn;
 
+  // DNS mode (--dns-mode), see dns.h.
+  bool dns_mode;
+  std::string domains_fname;
+  double dns_ratio;
+  uint64_t pkts_per_dns_response; // 0: only the announcements
+  bytes_t dns_pkt_size;           // with CRC, like pkt_size; set by dns_init()
+
   // Warmup mode (console `warmup <state>`): workers cycle through the warmup flow index
   // sequence (every flow once) instead of the configured distribution.
   bool warmup_active;

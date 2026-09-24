@@ -7,8 +7,11 @@
 #include <time.h>
 
 #include "config.h"
+#include "dns.h"
 #include "log.h"
 #include "cmdline.h"
+
+#include <cmath>
 
 struct config_t config;
 
@@ -19,24 +22,29 @@ struct config_t config;
 #define DEFAULT_TOTAL_FLOWS 10000
 #define DEFAULT_ZIPF_PARAM 1.26
 #define DEFAULT_KVS_GET_RATIO 0.0
+#define DEFAULT_DNS_RATIO 0.0014 // DNS responses' share of packets in the Meta4 paper's three-hour trace
 
 void config_init(int argc, char **argv) {
-  config.seed               = (uint64_t)time(NULL);
-  config.test_and_exit      = false;
-  config.num_flows          = DEFAULT_TOTAL_FLOWS;
-  config.dist               = UNIFORM;
-  config.zipf_param         = DEFAULT_ZIPF_PARAM;
-  config.force_unique_flows = false;
-  config.pkt_size           = DEFAULT_PKT_SIZE;
-  config.sync_cores         = false;
-  config.dump_flows_to_file = false;
-  config.kvs_mode           = false;
-  config.kvs_get_ratio      = DEFAULT_KVS_GET_RATIO;
-  config.tcp_syn            = false;
-  config.warmup_active      = false;
-  config.rx.port            = 0;
-  config.tx.port            = 1;
-  config.tx.num_cores       = 1;
+  config.seed                  = (uint64_t)time(NULL);
+  config.test_and_exit         = false;
+  config.num_flows             = DEFAULT_TOTAL_FLOWS;
+  config.dist                  = UNIFORM;
+  config.zipf_param            = DEFAULT_ZIPF_PARAM;
+  config.force_unique_flows    = false;
+  config.pkt_size              = DEFAULT_PKT_SIZE;
+  config.sync_cores            = false;
+  config.dump_flows_to_file    = false;
+  config.kvs_mode              = false;
+  config.kvs_get_ratio         = DEFAULT_KVS_GET_RATIO;
+  config.tcp_syn               = false;
+  config.dns_mode              = false;
+  config.dns_ratio             = DEFAULT_DNS_RATIO;
+  config.pkts_per_dns_response = 0;
+  config.dns_pkt_size          = 0;
+  config.warmup_active         = false;
+  config.rx.port               = 0;
+  config.tx.port               = 1;
+  config.tx.num_cores          = 1;
 
   runtime_config.running       = false;
   runtime_config.update_cnt    = 0;
@@ -86,6 +94,14 @@ void config_init(int argc, char **argv) {
   app.add_flag("--tcp-syn", config.tcp_syn,
                "SYN flood: every packet is a TCP SYN (fixed seq, no handshake, no state); not TCP traffic. Incompatible with --kvs-mode");
 
+  app.add_flag("--dns-mode", config.dns_mode,
+               "DNS mode: flows are client-server pairs, each announced by a DNS response before its data (see README). "
+               "Incompatible with --kvs-mode, --tcp-syn and --pcap");
+  app.add_option("--domains", config.domains_fname, "DNS mode: file naming the watched domains, one pattern per line");
+  app.add_option("--dns-ratio", config.dns_ratio, "DNS mode: fraction of packets that are DNS responses")
+      ->default_val(DEFAULT_DNS_RATIO)
+      ->check(CLI::Range(0.0, 1.0));
+
   uint32_t logical_batch_size = 0;
   CLI::Option *logical_batch_size_opt =
       app.add_option("--logical-batch-size", logical_batch_size, "Sort flow index sequence in batches of this size")
@@ -118,6 +134,18 @@ void config_init(int argc, char **argv) {
 
   if (config.tcp_syn && config.kvs_mode) {
     rte_exit(EXIT_FAILURE, "--tcp-syn and --kvs-mode are mutually exclusive.\n");
+  }
+
+  if (config.dns_mode) {
+    if (config.kvs_mode || config.tcp_syn || !config.pcap_fname.empty()) {
+      rte_exit(EXIT_FAILURE, "--dns-mode is incompatible with --kvs-mode, --tcp-syn and --pcap.\n");
+    }
+    if (config.domains_fname.empty()) {
+      rte_exit(EXIT_FAILURE, "--dns-mode requires --domains.\n");
+    }
+    // A fixed interval, not a draw per packet: the transmit path has no random numbers in it.
+    config.pkts_per_dns_response = config.dns_ratio > 0 ? (uint64_t)std::max(1.0, std::round(1.0 / config.dns_ratio)) : 0;
+    dns_init();
   }
 
   if (config.kvs_mode) {
@@ -167,6 +195,12 @@ void config_print() {
     LOG("KVS mode:         %s", config.kvs_mode ? "true" : "false");
     LOG("KVS get ratio:    %lf", config.kvs_get_ratio);
     LOG("TCP SYN flood:    %s", config.tcp_syn ? "true" : "false");
+    LOG("DNS mode:         %s", config.dns_mode ? "true" : "false");
+    if (config.dns_mode) {
+      LOG("DNS domains:      %s", config.domains_fname.c_str());
+      LOG("DNS ratio:        %lf (a response every %" PRIu64 " packets)", config.dns_ratio, config.pkts_per_dns_response);
+      LOG("DNS packet size:  %" PRIu64 " bytes", config.dns_pkt_size);
+    }
   } else {
     LOG("Pcap file:        %s", config.pcap_fname.c_str());
   }

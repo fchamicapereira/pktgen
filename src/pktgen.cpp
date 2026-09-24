@@ -33,6 +33,7 @@
 #include "stats.h"
 #include "config.h"
 #include "cmdline.h"
+#include "dns.h"
 
 // Source/destination MACs
 const struct rte_ether_addr src_mac = {{0xb4, 0x96, 0x91, 0xa4, 0x02, 0xe9}};
@@ -144,7 +145,8 @@ static inline int port_init(uint16_t port, unsigned num_rx_queues, unsigned num_
 }
 
 struct rte_mempool *create_mbuf_pool(unsigned lcore_id) {
-  const unsigned mbuf_entries = RTE_MAX(MBUF_CACHE_SIZE + BURST_SIZE + NUM_SAMPLE_PACKETS, MIN_NUM_MBUFS);
+  // Two sample sets per worker: data packets, and DNS responses in DNS mode.
+  const unsigned mbuf_entries = RTE_MAX(MBUF_CACHE_SIZE + BURST_SIZE + 2 * NUM_SAMPLE_PACKETS, MIN_NUM_MBUFS);
 
   /* Creates a new mempool in memory to hold the mbufs. */
   char MBUF_POOL_NAME[20];
@@ -233,7 +235,7 @@ static void generate_template_packet(byte_t *pkt, uint16_t size) {
 
   if (config.kvs_mode) {
     struct rte_udp_hdr *udp_hdr = (struct rte_udp_hdr *)(ip_hdr + 1);
-    udp_hdr->dst_port = rte_cpu_to_be_16(KVSTORE_PORT);
+    udp_hdr->dst_port           = rte_cpu_to_be_16(KVSTORE_PORT);
 
     struct kvs_hdr_t *kvs_hdr = (struct kvs_hdr_t *)(udp_hdr + 1);
     current_pkt_size += sizeof(kvs_hdr_t);
@@ -279,6 +281,24 @@ static void modify_packet(byte_t *pkt, const flow_t &flow, enum kvs_op kvs_op) {
   }
 }
 
+static void generate_dns_template_packet(byte_t *pkt) {
+  generate_template_packet(pkt, config.dns_pkt_size - RTE_ETHER_CRC_LEN);
+
+  struct rte_ether_hdr *ether_hdr = (struct rte_ether_hdr *)pkt;
+  struct rte_ipv4_hdr *ip_hdr     = (struct rte_ipv4_hdr *)(ether_hdr + 1);
+  struct rte_udp_hdr *udp_hdr     = (struct rte_udp_hdr *)(ip_hdr + 1);
+
+  ip_hdr->src_addr  = dns_resolver_addr();
+  udp_hdr->src_port = rte_cpu_to_be_16(DNS_PORT);
+}
+
+// A DNS-mode warmup sends nothing but DNS packets; otherwise one every few hundred packets does
+// not move the average.
+static inline bits_t paced_pkt_bits(const worker_config_t *worker_config) {
+  const bytes_t size = (config.dns_mode && config.warmup_active) ? config.dns_pkt_size : worker_config->pkt_size;
+  return size * 8;
+}
+
 static void dump_flows_to_file() {
   bytes_t pkt_size_without_crc = config.pkt_size - 4;
 
@@ -287,6 +307,13 @@ static void dump_flows_to_file() {
 
   struct pcap_pkthdr header = {
       .ts = {.tv_sec = 0, .tv_usec = 0}, .caplen = (bpf_u_int32)pkt_size_without_crc, .len = (bpf_u_int32)pkt_size_without_crc};
+
+  byte_t dns_template_packet[MAX_PKT_SIZE];
+  struct pcap_pkthdr dns_header = header;
+  if (config.dns_mode) {
+    generate_dns_template_packet(dns_template_packet);
+    dns_header.caplen = dns_header.len = (bpf_u_int32)(config.dns_pkt_size - RTE_ETHER_CRC_LEN);
+  }
 
   pcap_t *p         = NULL;
   pcap_dumper_t *pd = NULL;
@@ -300,8 +327,13 @@ static void dump_flows_to_file() {
   }
 
   const std::vector<flow_t> &flows = get_generated_flows();
-  for (const flow_t &flow : flows) {
-    modify_packet(template_packet, flow, KVS_OP_GET);
+  for (uint64_t i = 0; i < flows.size(); i++) {
+    // In DNS mode, each pair's announcement precedes its data, as it does on the wire.
+    if (config.dns_mode) {
+      dns_modify_packet(dns_template_packet, i);
+      pcap_dump((u_char *)pd, &dns_header, dns_template_packet);
+    }
+    modify_packet(template_packet, flows[i], KVS_OP_GET);
     pcap_dump((u_char *)pd, &header, template_packet);
   }
 
@@ -356,6 +388,30 @@ static int tx_worker_main(void *arg) {
     rte_memcpy(rte_pktmbuf_mtod(mbufs[i], void *), template_packet, pkt_size_without_crc);
   }
 
+  // A burst draws from either set, so no packet is ever resized on the transmit path.
+  struct rte_mbuf **dns_mbufs = nullptr;
+  if (config.dns_mode) {
+    dns_mbufs = (struct rte_mbuf **)rte_malloc("dns mbufs", sizeof(rte_mbuf *) * NUM_SAMPLE_PACKETS, 0);
+    if (dns_mbufs == NULL) {
+      rte_exit(EXIT_FAILURE, "Cannot allocate DNS mbufs\n");
+    }
+
+    const bytes_t dns_pkt_size_without_crc = config.dns_pkt_size - RTE_ETHER_CRC_LEN;
+    byte_t dns_template_packet[MAX_PKT_SIZE];
+    generate_dns_template_packet(dns_template_packet);
+
+    for (uint32_t i = 0; i < NUM_SAMPLE_PACKETS; i++) {
+      dns_mbufs[i] = rte_pktmbuf_alloc(worker_config->pool);
+
+      if (unlikely(dns_mbufs[i] == nullptr)) {
+        rte_exit(EXIT_FAILURE, "Failed to create DNS mbuf\n");
+      }
+
+      rte_pktmbuf_append(dns_mbufs[i], dns_pkt_size_without_crc);
+      rte_memcpy(rte_pktmbuf_mtod(dns_mbufs[i], void *), dns_template_packet, dns_pkt_size_without_crc);
+    }
+  }
+
   // Triger clock scale calculation beforehand, as it pauses the execution for 1 second.
   clock_scale();
 
@@ -365,7 +421,7 @@ static int tx_worker_main(void *arg) {
   uint64_t last_update_cnt = 0;
 
   // Rate-limiting
-  ticks_t ticks_per_burst = compute_ticks_per_burst(worker_config->runtime->rate_per_core, (worker_config->pkt_size * 8));
+  ticks_t ticks_per_burst = compute_ticks_per_burst(worker_config->runtime->rate_per_core, paced_pkt_bits(worker_config));
 
   // Rate control
   ticks_t period_end_tick   = 0;
@@ -394,6 +450,13 @@ static int tx_worker_main(void *arg) {
 
   uint64_t churn_flow_idx = 0;
 
+  // Counted down rather than computed: no division and no random number per packet.
+  const bool dns_mode                   = config.dns_mode;
+  const uint64_t pkts_per_dns_response  = config.pkts_per_dns_response;
+  uint64_t pkts_until_next_dns_response = pkts_per_dns_response;
+  uint32_t dns_mbuf_offset              = 0;
+  rte_mbuf *burst[BURST_SIZE];
+
   // Run until the application is killed
   while (likely(!quit)) {
     // Check if the configuration was updated. We probably need to recompute some stuff before running again.
@@ -402,7 +465,7 @@ static int tx_worker_main(void *arg) {
       wait_to_start();
 
       last_update_cnt       = worker_config->runtime->update_cnt;
-      ticks_per_burst       = compute_ticks_per_burst(worker_config->runtime->rate_per_core, worker_config->pkt_size * 8);
+      ticks_per_burst       = compute_ticks_per_burst(worker_config->runtime->rate_per_core, paced_pkt_bits(worker_config));
       flow_ticks            = worker_config->runtime->flow_ttl * clock_scale() / 1000;
       flow_ticks_offset_inc = flow_ticks / num_total_flows;
       first_tick            = now();
@@ -415,22 +478,19 @@ static int tx_worker_main(void *arg) {
 
     period_end_tick = (period_start_tick + ticks_per_burst);
 
-    rte_mbuf **mbuf_burst = mbufs + mbuf_burst_offset;
+    rte_mbuf **data_burst = mbufs + mbuf_burst_offset;
     mbuf_burst_offset     = (mbuf_burst_offset + BURST_SIZE) % NUM_SAMPLE_PACKETS;
 
     const uint64_t burst_base =
         config.sync_cores ? shared_flow_idx_counter.fetch_add(BURST_SIZE, std::memory_order_relaxed) : local_flow_idx_counter;
 
     // In warmup mode, walk the warmup sequence (every flow once) instead of the distribution.
-    const std::vector<uint64_t> &seq = config.warmup_active ? local_warmup_seq : local_seq;
+    const bool warmup                = config.warmup_active;
+    const std::vector<uint64_t> &seq = warmup ? local_warmup_seq : local_seq;
     const size_t seq_size            = seq.size();
 
     // Generate a burst of packets
     for (int i = 0; i < BURST_SIZE; i++) {
-      rte_mbuf *mbuf = mbuf_burst[i % NUM_SAMPLE_PACKETS];
-      total_pkt_size += mbuf->pkt_len;
-      byte_t *pkt = rte_pktmbuf_mtod(mbuf, byte_t *);
-
       const uint64_t flow_idx   = seq[(burst_base + i) % seq_size];
       ticks_t &flow_timer       = flows_timers[flow_idx];
       size_t &chosen_kvs_op_idx = chosen_kvs_op_idxs[flow_idx];
@@ -444,14 +504,37 @@ static int tx_worker_main(void *arg) {
         churn_flow_idx = (churn_flow_idx + 1) % num_total_flows;
       }
 
-      const flow_t &flow = flows[flow_idx];
-      modify_packet(pkt, flow, chosen_kvs_op);
+      flow_t &flow = ::flows[flow_idx];
+
+      bool send_dns_response = false;
+      if (dns_mode) {
+        if (warmup || !flow.dns_announced) {
+          send_dns_response = true;
+        } else if (pkts_per_dns_response != 0 && --pkts_until_next_dns_response == 0) {
+          pkts_until_next_dns_response = pkts_per_dns_response;
+          send_dns_response            = true;
+        }
+      }
+
+      rte_mbuf *mbuf;
+      if (send_dns_response) {
+        mbuf            = dns_mbufs[dns_mbuf_offset];
+        dns_mbuf_offset = (dns_mbuf_offset + 1) % NUM_SAMPLE_PACKETS;
+        dns_modify_packet(rte_pktmbuf_mtod(mbuf, byte_t *), flow_idx);
+        flow.dns_announced = 1;
+      } else {
+        mbuf = data_burst[i];
+        modify_packet(rte_pktmbuf_mtod(mbuf, byte_t *), flow, chosen_kvs_op);
+      }
+
+      total_pkt_size += mbuf->pkt_len;
 
       // HACK(sadok): Increase refcnt to avoid freeing.
       mbuf->refcnt = MIN_NUM_MBUFS;
+      burst[i]     = mbuf;
     }
 
-    num_total_tx += rte_eth_tx_burst(config.tx.port, queue_id, mbuf_burst, BURST_SIZE);
+    num_total_tx += rte_eth_tx_burst(config.tx.port, queue_id, burst, BURST_SIZE);
 
     if (!config.sync_cores) {
       local_flow_idx_counter = (local_flow_idx_counter + BURST_SIZE) % seq_size;
