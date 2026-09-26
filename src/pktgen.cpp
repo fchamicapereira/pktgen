@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <pcap.h>
 #include <rte_cycles.h>
 #include <rte_eal.h>
@@ -435,20 +436,23 @@ static int tx_worker_main(void *arg) {
   uint64_t num_total_tx           = 0;
   uint64_t local_flow_idx_counter = 0;
 
-  ticks_t flow_ticks            = worker_config->runtime->flow_ttl * clock_scale() / 1000;
-  ticks_t flow_ticks_offset_inc = flow_ticks / num_total_flows;
-
-  std::vector<ticks_t> flows_timers(num_total_flows);
   std::vector<size_t> chosen_kvs_op_idxs(num_total_flows, 0);
-
-  // Spreading out the churn, to avoid bursty churn.
-  for (uint32_t i = 0; i < num_total_flows; i++) {
-    flows_timers[i] = first_tick + i * flow_ticks_offset_inc;
-  }
 
   uint16_t queue_id = worker_config->queue_id;
 
-  uint64_t churn_flow_idx = 0;
+  // Churn: every flow is replaced once per flow_ttl, spread evenly in time. Each worker owns the
+  // flow indexes congruent to its id modulo the worker count and replaces the next one of them
+  // every churn_interval ticks, the workers staggered so that the fleet's replacements are evenly
+  // spaced too. The cadence is by time alone: churn used to fire off per-flow timers checked on
+  // the flow being sent, and every worker that sent a flow fired that flow's timer, so a random
+  // sequence (every worker sends every flow) churned num_cores times the configured rate, with
+  // every worker replacing the same index in lockstep, while the sequential uniform walk (each
+  // worker sends its own share) churned the configured rate but only ever a share of the indexes.
+  const uint16_t num_workers = config.tx.num_cores;
+  ticks_t flow_ticks         = worker_config->runtime->flow_ttl * clock_scale() / 1000;
+  ticks_t churn_interval     = std::max<ticks_t>(1, flow_ticks / num_total_flows * num_workers);
+  ticks_t next_churn_tick    = first_tick + queue_id * (flow_ticks / num_total_flows);
+  uint64_t churn_flow_idx    = queue_id;
 
   // Counted down rather than computed: no division and no random number per packet.
   const bool dns_mode                   = config.dns_mode;
@@ -464,19 +468,22 @@ static int tx_worker_main(void *arg) {
       elapsed_ticks += now() - first_tick;
       wait_to_start();
 
-      last_update_cnt       = worker_config->runtime->update_cnt;
-      ticks_per_burst       = compute_ticks_per_burst(worker_config->runtime->rate_per_core, paced_pkt_bits(worker_config));
-      flow_ticks            = worker_config->runtime->flow_ttl * clock_scale() / 1000;
-      flow_ticks_offset_inc = flow_ticks / num_total_flows;
-      first_tick            = now();
-
-      for (uint32_t i = 0; i < num_total_flows; i++) {
-        // Spreading out the churn, to avoid bursty churn.
-        flows_timers[i] = first_tick + i * flow_ticks_offset_inc;
-      }
+      last_update_cnt = worker_config->runtime->update_cnt;
+      ticks_per_burst = compute_ticks_per_burst(worker_config->runtime->rate_per_core, paced_pkt_bits(worker_config));
+      flow_ticks      = worker_config->runtime->flow_ttl * clock_scale() / 1000;
+      churn_interval  = std::max<ticks_t>(1, flow_ticks / num_total_flows * num_workers);
+      first_tick      = now();
+      next_churn_tick = first_tick + queue_id * (flow_ticks / num_total_flows);
     }
 
     period_end_tick = (period_start_tick + ticks_per_burst);
+
+    // Inducing churn by randomizing flows during run.
+    while (flow_ticks > 0 && period_start_tick >= next_churn_tick) {
+      randomize_flow(churn_flow_idx);
+      churn_flow_idx = (churn_flow_idx + num_workers) % num_total_flows;
+      next_churn_tick += churn_interval;
+    }
 
     rte_mbuf **data_burst = mbufs + mbuf_burst_offset;
     mbuf_burst_offset     = (mbuf_burst_offset + BURST_SIZE) % NUM_SAMPLE_PACKETS;
@@ -492,17 +499,9 @@ static int tx_worker_main(void *arg) {
     // Generate a burst of packets
     for (int i = 0; i < BURST_SIZE; i++) {
       const uint64_t flow_idx   = seq[(burst_base + i) % seq_size];
-      ticks_t &flow_timer       = flows_timers[flow_idx];
       size_t &chosen_kvs_op_idx = chosen_kvs_op_idxs[flow_idx];
       enum kvs_op chosen_kvs_op = kvs_ops_per_flow[flow_idx][chosen_kvs_op_idx];
       chosen_kvs_op_idx         = (chosen_kvs_op_idx + 1) % total_kvs_ops_per_flow;
-
-      // Inducing churn by randomizing flows during run.
-      if (flow_ticks > 0 && period_start_tick >= flow_timer) {
-        flow_timer += flow_ticks;
-        randomize_flow(churn_flow_idx);
-        churn_flow_idx = (churn_flow_idx + 1) % num_total_flows;
-      }
 
       flow_t &flow = ::flows[flow_idx];
 
