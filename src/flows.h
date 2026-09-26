@@ -63,6 +63,8 @@ std::vector<std::vector<uint64_t>> generate_flow_idx_sequence_per_worker();
 void generate_warmup_flow_idx_sequence();
 std::vector<std::vector<uint64_t>> generate_warmup_flow_idx_sequence_per_worker();
 void randomize_flow(uint64_t flow_idx);
+uint64_t get_churn_events(); // flows replaced by churn since the last reset
+void reset_churn_events();
 
 void generate_unique_flows_per_worker();
 const std::vector<flow_t> &get_worker_flows(unsigned worker_id);

@@ -3,6 +3,7 @@
 
 #include "log.h"
 #include "config.h"
+#include "flows.h"
 #include "stats.h"
 
 static void cmd_stats_display_port(uint16_t port_id) {
@@ -107,6 +108,7 @@ void cmd_stats_display_compact() {
   LOG("  TX:   %" PRIu64 " pkts %" PRIu64 " bytes", stats.tx_pkts, stats.tx_bytes);
   LOG("  RX:   %" PRIu64 " pkts %" PRIu64 " bytes", stats.rx_pkts, stats.rx_bytes);
   LOG("  Loss: %.2f%%", 100 * loss);
+  LOG("  Churn: %" PRIu64 " flows", get_churn_events());
 }
 
 static void reset_stats(uint16_t port) {
@@ -126,4 +128,5 @@ static void reset_stats(uint16_t port) {
 void cmd_stats_reset() {
   reset_stats(config.tx.port);
   reset_stats(config.rx.port);
+  reset_churn_events();
 }

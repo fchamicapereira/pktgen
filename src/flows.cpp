@@ -1,5 +1,7 @@
 #include "flows.h"
 
+#include <atomic>
+
 #include <rte_common.h>
 #include <rte_random.h>
 
@@ -110,9 +112,15 @@ static void generate_base_flows() {
   }
 }
 
+static std::atomic<uint64_t> churn_events{0};
+
+uint64_t get_churn_events() { return churn_events.load(); }
+void reset_churn_events() { churn_events = 0; }
+
 void randomize_flow(uint64_t flow_idx) {
   assert(flow_idx < flows.size() && "Invalid flow index");
   flows[flow_idx] = generate_random_flow();
+  churn_events++;
 
   if (config.dns_mode) {
     dns_build_message(flow_idx);
