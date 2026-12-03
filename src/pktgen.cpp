@@ -350,7 +350,7 @@ static inline uint64_t compute_ticks_per_burst(rate_gbps_t rate, bits_t pkt_size
     return 0;
   }
 
-  pkt_size += (20 + RTE_ETHER_CRC_LEN) * 8; // CRC and inter-packet gap.
+  pkt_size += 20 * 8; // Preamble and inter-frame gap: packet sizes already include the CRC.
   double packets_per_us = (rate * 1000 / pkt_size);
   uint64_t ticks_per_us = clock_scale();
 
